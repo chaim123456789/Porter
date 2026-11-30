@@ -1,4 +1,5 @@
 import type { Price, TripPlan } from '../types';
+import { initFirebase } from '../firebase';
 import { matchVerifiedRoute } from '../data/verifiedRoutes';
 import {
   checkSingleOptionPriceWithFirebase,
@@ -31,6 +32,14 @@ export async function refreshPlanWithOfficialFares(plan: TripPlan): Promise<Fare
   }
 
   try {
+    const fb = await initFirebase();
+    if (!fb.ai || !fb.isFirebaseConfigured) {
+      return {
+        plan: null,
+        error: "AI isn't configured",
+        validationFailed: false,
+      };
+    }
     const faresMap = await fetchOfficialFaresWithFirebase(routeKey);
     const nowIso = new Date().toISOString();
 
@@ -93,6 +102,14 @@ export async function checkSingleOptionPrice(
   }
 
   try {
+    const fb = await initFirebase();
+    if (!fb.ai || !fb.isFirebaseConfigured) {
+      return {
+        plan: null,
+        error: "AI isn't configured",
+        validationFailed: false,
+      };
+    }
     const fetchedPrice: Price = await checkSingleOptionPriceWithFirebase({
       airportName: plan.airport.name,
       airportIata: plan.airport.iata,

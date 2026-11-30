@@ -1,20 +1,13 @@
+import { initFirebase } from '../firebase';
 import { translateWithFirebase } from '../engine/firebaseEngine';
 import { formatPrice } from '../engine/validate';
-import type { TripPlan } from '../types';
+import {
+  SUPPORTED_LANGUAGES,
+  type SupportedLanguage,
+  type TripPlan,
+} from '../types';
 
-export const SUPPORTED_LANGUAGES = [
-  'English',
-  'Japanese',
-  'Thai',
-  'French',
-  'Spanish',
-  'German',
-  'Italian',
-  'Portuguese',
-  'Chinese',
-] as const;
-
-export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
+export { SUPPORTED_LANGUAGES, type SupportedLanguage };
 
 export interface TranslationOutput {
   translatedAnswer: string | null;
@@ -122,6 +115,17 @@ export async function translateAnswerAndTitles(params: {
     ? maskProtectedStrings(answerText, protectedTokens)
     : null;
   const sourceTitles = plan.options.map((o) => o.title);
+
+  if (!params.translator) {
+    const fb = await initFirebase();
+    if (!fb.ai || !fb.isFirebaseConfigured) {
+      return {
+        translatedAnswer: null,
+        translatedTitles: {},
+        unavailable: true,
+      };
+    }
+  }
 
   const rawResult = await runTranslator({
     targetLanguage,

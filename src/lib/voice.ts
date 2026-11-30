@@ -39,6 +39,10 @@ function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
   return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
 }
 
+export const MAX_VOICE_RECORDING_MS = 3 * 60 * 1000;
+export const MAX_VOICE_RECORDING_MESSAGE =
+  'Recording stopped at 3 minutes. Check the text, then send, or record again.';
+
 export interface VoiceController {
   stop: () => void;
 }
@@ -49,9 +53,34 @@ export function startVoiceCapture(callbacks: {
   onStop: () => void;
 }): VoiceController {
   let active = true;
+  let stoppedByLimit = false;
+  let stopReported = false;
+  let hadFatalError = false;
+  let sessionRunning = false;
+  let committedText = '';
+  let sessionText = '';
   let recognition: SpeechRecognitionInstance | null = null;
   let mediaRecorder: MediaRecorder | null = null;
   let mediaStream: MediaStream | null = null;
+  let restartTimer: ReturnType<typeof setTimeout> | null = null;
+  let limitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimers = () => {
+    if (restartTimer !== null) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    if (limitTimer !== null) {
+      clearTimeout(limitTimer);
+      limitTimer = null;
+    }
+  };
+
+  const reportStop = () => {
+    if (stopReported) return;
+    stopReported = true;
+    callbacks.onStop();
+  };
 
   const stopTracks = () => {
     if (mediaStream) {
@@ -60,14 +89,43 @@ export function startVoiceCapture(callbacks: {
     }
   };
 
+  const finalizeSpeech = () => {
+    clearTimers();
+    if (sessionText) {
+      committedText = [committedText, sessionText].filter(Boolean).join(' ');
+      sessionText = '';
+    }
+    if (committedText) {
+      callbacks.onTranscript(committedText);
+    }
+    reportStop();
+    if (stoppedByLimit) {
+      callbacks.onError(MAX_VOICE_RECORDING_MESSAGE);
+    } else if (!committedText && !hadFatalError) {
+      callbacks.onError('No speech heard.');
+    }
+  };
+
   const startMediaFallback = async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      active = false;
+      hadFatalError = true;
+      clearTimers();
+      reportStop();
+      callbacks.onError('Not connected. Speech recognition needs a connection.');
+      return;
+    }
+
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== 'function' ||
       typeof MediaRecorder === 'undefined'
     ) {
-      callbacks.onStop();
+      active = false;
+      hadFatalError = true;
+      clearTimers();
+      reportStop();
       callbacks.onError('Voice input is not supported in this browser.');
       return;
     }
@@ -76,6 +134,7 @@ export function startVoiceCapture(callbacks: {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!active) {
         stream.getTracks().forEach((t) => t.stop());
+        reportStop();
         return;
       }
       mediaStream = stream;
@@ -97,11 +156,14 @@ export function startVoiceCapture(callbacks: {
       };
 
       recorder.onstop = async () => {
+        clearTimers();
         stopTracks();
-        callbacks.onStop();
+        reportStop();
         const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
         if (blob.size < 100) {
-          callbacks.onError('No speech was heard. Please try again.');
+          callbacks.onError(
+            stoppedByLimit ? MAX_VOICE_RECORDING_MESSAGE : 'No speech heard.'
+          );
           return;
         }
         try {
@@ -110,77 +172,191 @@ export function startVoiceCapture(callbacks: {
             base64,
             recorder.mimeType || 'audio/webm'
           );
-          callbacks.onTranscript(transcript);
+          if (transcript) {
+            callbacks.onTranscript(transcript);
+          }
+          if (stoppedByLimit) {
+            callbacks.onError(MAX_VOICE_RECORDING_MESSAGE);
+          }
         } catch (err) {
           callbacks.onError(
-            err instanceof Error ? err.message : 'Could not transcribe voice input.'
+            stoppedByLimit
+              ? MAX_VOICE_RECORDING_MESSAGE
+              : err instanceof Error
+                ? err.message
+                : 'Could not transcribe voice input.'
           );
         }
       };
 
       recorder.start();
     } catch {
+      active = false;
+      hadFatalError = true;
+      clearTimers();
       stopTracks();
-      callbacks.onStop();
+      reportStop();
       callbacks.onError('Microphone access was blocked.');
     }
   };
 
+  limitTimer = setTimeout(() => {
+    if (!active) return;
+    stoppedByLimit = true;
+    active = false;
+    if (restartTimer !== null) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    try {
+      recognition?.stop();
+    } catch {
+      // Ignore
+    }
+    try {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        mediaRecorder.stop();
+      }
+    } catch {
+      // Ignore
+    }
+    if (!sessionRunning && (!mediaRecorder || mediaRecorder.state === 'inactive')) {
+      finalizeSpeech();
+    }
+  }, MAX_VOICE_RECORDING_MS);
+
   const SpeechCtor = getSpeechRecognitionCtor();
-  if (SpeechCtor) {
+
+  const startSpeechSession = () => {
+    if (!active || !SpeechCtor) return;
     try {
       const rec = new SpeechCtor();
       recognition = rec;
-      rec.lang = 'en-US';
+      rec.lang = 'en-GB';
       rec.interimResults = true;
       rec.maxAlternatives = 1;
-      rec.continuous = false;
-      let latest = '';
-      let errored = false;
+      rec.continuous = true;
+      sessionText = '';
 
       rec.onresult = (ev) => {
         let combined = '';
         for (let i = 0; i < ev.results.length; i++) {
           combined += ev.results[i][0].transcript + ' ';
         }
-        latest = combined.trim();
+        sessionText = combined.trim();
+        const full = [committedText, sessionText].filter(Boolean).join(' ');
+        if (full) {
+          callbacks.onTranscript(full);
+        }
       };
 
       rec.onerror = (ev) => {
-        errored = true;
-        if (ev.error === 'network') {
-          void startMediaFallback();
+        if (ev.error === 'no-speech' && active) {
+          // Keep listening through pauses; onend will restart if browser ends session
           return;
         }
-        callbacks.onStop();
-        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-          callbacks.onError('Microphone access was blocked.');
-        } else if (ev.error !== 'aborted') {
-          callbacks.onError('Could not hear you clearly. Please try again.');
+        if (ev.error === 'aborted') {
+          return;
         }
+        if (ev.error === 'network') {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            active = false;
+            hadFatalError = true;
+            sessionRunning = false;
+            clearTimers();
+            reportStop();
+            callbacks.onError('Not connected. Speech recognition needs a connection.');
+            return;
+          }
+          if (!committedText && !sessionText) {
+            sessionRunning = false;
+            recognition = null;
+            void startMediaFallback();
+            return;
+          }
+          return;
+        }
+        if (
+          ev.error === 'not-allowed' ||
+          ev.error === 'service-not-allowed' ||
+          ev.error === 'audio-capture'
+        ) {
+          active = false;
+          hadFatalError = true;
+          sessionRunning = false;
+          clearTimers();
+          reportStop();
+          callbacks.onError(
+            ev.error === 'audio-capture'
+              ? 'No microphone found.'
+              : 'Microphone access was blocked.'
+          );
+          return;
+        }
+        active = false;
+        hadFatalError = true;
+        sessionRunning = false;
+        clearTimers();
+        reportStop();
+        callbacks.onError(
+          ev.error
+            ? `Speech recognition failed (${ev.error}).`
+            : 'Speech recognition failed.'
+        );
       };
 
       rec.onend = () => {
-        if (errored) return;
-        callbacks.onStop();
-        if (latest) {
-          callbacks.onTranscript(latest);
-        } else {
-          callbacks.onError('No speech was heard. Please try again.');
+        sessionRunning = false;
+        if (sessionText) {
+          committedText = [committedText, sessionText].filter(Boolean).join(' ');
+          sessionText = '';
+          callbacks.onTranscript(committedText);
         }
+        if (active) {
+          // Browser stopped recognition during a pause — restart while user is still recording
+          restartTimer = setTimeout(() => {
+            restartTimer = null;
+            if (active) {
+              startSpeechSession();
+            }
+          }, 120);
+          return;
+        }
+        finalizeSpeech();
       };
 
+      sessionRunning = true;
       rec.start();
     } catch {
-      void startMediaFallback();
+      sessionRunning = false;
+      recognition = null;
+      if (active && !committedText) {
+        void startMediaFallback();
+      } else {
+        active = false;
+        finalizeSpeech();
+      }
     }
+  };
+
+  if (SpeechCtor) {
+    startSpeechSession();
   } else {
     void startMediaFallback();
   }
 
   return {
     stop: () => {
+      if (!active && stopReported) return;
       active = false;
+      if (restartTimer !== null) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      if (limitTimer !== null) {
+        clearTimeout(limitTimer);
+        limitTimer = null;
+      }
       try {
         recognition?.stop();
       } catch {
@@ -192,6 +368,9 @@ export function startVoiceCapture(callbacks: {
         }
       } catch {
         // Ignore
+      }
+      if (!sessionRunning && (!mediaRecorder || mediaRecorder.state === 'inactive')) {
+        finalizeSpeech();
       }
       stopTracks();
     },
