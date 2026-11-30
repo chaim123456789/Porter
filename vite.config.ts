@@ -2,10 +2,32 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import { fileURLToPath } from 'url';
+import { defineConfig, loadEnv } from 'vite';
 
-export default defineConfig(() => {
+const rootDir = import.meta.dirname ?? path.dirname(fileURLToPath(import.meta.url));
+
+export default defineConfig(({ mode }) => {
+  const loaded = loadEnv(mode, process.cwd(), '');
+  const getEnv = (key: string): string => {
+    const val = process.env[key] ?? loaded[key] ?? '';
+    return typeof val === 'string' ? val.trim() : '';
+  };
+
+  const buildStamp = new Date().toISOString();
+
   return {
+    define: {
+      __PORTER_BUILD_STAMP__: JSON.stringify(buildStamp),
+      'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify(getEnv('VITE_FIREBASE_API_KEY')),
+      'import.meta.env.VITE_FIREBASE_AUTH_DOMAIN': JSON.stringify(getEnv('VITE_FIREBASE_AUTH_DOMAIN')),
+      'import.meta.env.VITE_FIREBASE_PROJECT_ID': JSON.stringify(getEnv('VITE_FIREBASE_PROJECT_ID')),
+      'import.meta.env.VITE_FIREBASE_STORAGE_BUCKET': JSON.stringify(getEnv('VITE_FIREBASE_STORAGE_BUCKET')),
+      'import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID': JSON.stringify(getEnv('VITE_FIREBASE_MESSAGING_SENDER_ID')),
+      'import.meta.env.VITE_FIREBASE_APP_ID': JSON.stringify(getEnv('VITE_FIREBASE_APP_ID')),
+      'import.meta.env.VITE_APPCHECK_SITE_KEY': JSON.stringify(getEnv('VITE_APPCHECK_SITE_KEY')),
+      'import.meta.env.VITE_APPCHECK_DEBUG': JSON.stringify(getEnv('VITE_APPCHECK_DEBUG')),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -18,11 +40,11 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
 
           // Inject built JS and CSS bundle paths into dist/sw.js so the service worker
@@ -46,12 +68,14 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(rootDir, '.'),
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      hmr: process.env.DISABLE_HMR !== 'true',
+      // HMR is disabled in AI Studio.
+      hmr: false,
+      ws: false,
+      allowedHosts: true,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };
