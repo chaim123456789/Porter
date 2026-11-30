@@ -1,12 +1,17 @@
 import React from 'react';
-import { AlertCircle, Check, Settings, Smartphone, Wifi, WifiOff } from 'lucide-react';
+import { AlertCircle, Check, Settings, Wifi, WifiOff } from 'lucide-react';
 import type { EngineId, NanoStatus } from '../types';
+import {
+  getLastAiCall,
+  subscribeLastAiCall,
+  type LastAiCallRecord,
+} from '../lib/lastAiCall';
 import { formatUpdatedAge } from '../lib/pwa';
 import { EngineBadge } from './EngineBadge';
 
 interface HeaderProps {
   isOnline: boolean;
-  isFirebaseConfigured: boolean;
+  isFirebaseConfigured: boolean | null;
   lastUpdated: string | null;
   activeEngine: EngineId | null;
   nanoStatus: NanoStatus;
@@ -33,18 +38,39 @@ export const Header: React.FC<HeaderProps> = ({
   onStartNanoSetup,
   onOpenSettings,
 }) => {
+  const [lastAiCall, setLastAiCall] = React.useState<LastAiCallRecord | null>(() =>
+    getLastAiCall()
+  );
+
+  React.useEffect(() => {
+    setLastAiCall(getLastAiCall());
+    return subscribeLastAiCall((rec) => {
+      setLastAiCall(rec);
+    });
+  }, []);
+
   const updatedText = formatUpdatedAge(lastUpdated);
-  const offlineLabel = updatedText ? `Offline · ${updatedText}` : 'Offline';
+  const usingNano = !isTouchPhone && (activeEngine === 'nano' || (!isOnline && nanoStatus === 'ready'));
+  const offlineLabel = updatedText
+    ? `Offline - using saved trip info · ${updatedText}`
+    : 'Offline - using saved trip info';
+  const statusLabel = usingNano
+    ? isOnline
+      ? 'Using Nano'
+      : `Using Nano · ${offlineLabel}`
+    : isOnline
+      ? 'Online'
+      : offlineLabel;
   const hasRealProgress =
     typeof nanoProgress === 'number' && Number.isFinite(nanoProgress) && nanoProgress > 0;
   const progressPercent = hasRealProgress ? Math.round(nanoProgress * 100) : null;
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-[960px] items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-        <div className="flex items-center gap-2.5 shrink-0">
+      <div className="mx-auto flex max-w-[1120px] items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+        <div className="flex items-center gap-2.5 min-w-0">
           <div
-            className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0F766E] text-white"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#0F766E] text-white"
             aria-hidden="true"
           >
             <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2">
@@ -53,9 +79,14 @@ export const Header: React.FC<HeaderProps> = ({
               <path d="M8 19v1.5M16 19v1.5" strokeLinecap="round" />
             </svg>
           </div>
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
-            Porter
-          </span>
+          <div className="min-w-0">
+            <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+              Porter
+            </span>
+            <p className="hidden text-[11px] text-slate-500 sm:block break-words">
+              Porter in your pocket · Your full arrival plan, online or offline
+            </p>
+          </div>
         </div>
 
         <div className="flex items-center gap-2 min-w-0">
@@ -63,7 +94,7 @@ export const Header: React.FC<HeaderProps> = ({
             role="status"
             aria-live="polite"
             className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-              isOnline
+              isOnline || usingNano
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                 : 'border-amber-200 bg-amber-50 text-amber-900'
             }`}
@@ -73,8 +104,8 @@ export const Header: React.FC<HeaderProps> = ({
             ) : (
               <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             )}
-            <span className="truncate max-w-[190px] sm:max-w-none">
-              {isOnline ? 'Online · Live' : offlineLabel}
+            <span className="truncate max-w-[200px] sm:max-w-none">
+              {statusLabel}
             </span>
           </div>
 
@@ -90,9 +121,9 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Firebase environment setup banner when env config is missing */}
-      {!isFirebaseConfigured && !quietHours && (
+      {isFirebaseConfigured === false && !quietHours && (
         <div className="border-t border-amber-200 bg-amber-50">
-          <div className="mx-auto flex max-w-[960px] items-center gap-2 px-4 py-2 text-xs font-medium text-amber-950 sm:px-6">
+          <div className="mx-auto flex max-w-[1120px] items-center gap-2 px-4 py-1.5 text-xs font-medium text-amber-950 sm:px-6">
             <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
             <span>
               Porter isn&apos;t configured yet. Add the Firebase settings in your environment.
@@ -104,24 +135,24 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Engine badge row: hidden until an engine produces a user-visible answer */}
       {activeEngine !== null && (
         <div className="border-t border-slate-100 bg-slate-50/80">
-          <div className="mx-auto flex max-w-[960px] items-center px-4 py-1.5 sm:px-6">
-            <EngineBadge engine={activeEngine} />
+          <div className="mx-auto flex max-w-[1120px] items-center px-4 py-1.5 sm:px-6">
+            <EngineBadge engine={activeEngine} offline={!isOnline} />
           </div>
         </div>
       )}
 
-      {/* Desktop Nano availability setup card via Firebase AI Logic */}
+      {/* Desktop Nano availability setup card via Firebase AI Logic (hidden completely on mobile) */}
       {!quietHours &&
         isFirebaseConfigured &&
         !isTouchPhone &&
         (isSettingUpNano || (nanoStatus === 'not ready' && isOnline)) && (
           <div className="border-t border-slate-200 bg-slate-50">
-            <div className="mx-auto max-w-[960px] px-4 py-3 sm:px-6">
-              <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="mx-auto max-w-[1120px] px-4 py-2.5 sm:px-6">
+              <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="space-y-0.5">
                   <p className="text-sm font-semibold text-slate-900">Work offline with Nano</p>
                   <p className="text-xs text-slate-600">
-                    Nano runs on this computer through Firebase AI Logic, so Porter can re-plan your trip without internet.
+                    Nano runs on desktop Chrome through Firebase AI Logic.
                   </p>
                   {nanoError && (
                     <p className="pt-1 text-xs font-medium text-red-700" role="alert">
@@ -184,20 +215,11 @@ export const Header: React.FC<HeaderProps> = ({
 
       {nanoStatus === 'ready' && !isTouchPhone && (
         <div className="border-t border-slate-100 bg-white">
-          <div className="mx-auto flex max-w-[960px] items-center px-4 py-1.5 sm:px-6">
+          <div className="mx-auto flex max-w-[1120px] items-center px-4 py-1.5 sm:px-6">
             <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-800">
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
               Nano ready
             </span>
-          </div>
-        </div>
-      )}
-
-      {(isTouchPhone || (!isTouchPhone && !isOnline && nanoStatus !== 'ready')) && (
-        <div className="border-t border-amber-200 bg-amber-50">
-          <div className="mx-auto flex max-w-[960px] items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-amber-900 sm:px-6">
-            <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>Offline mode — Nano on desktop</span>
           </div>
         </div>
       )}

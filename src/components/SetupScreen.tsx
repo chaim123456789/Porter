@@ -1,27 +1,86 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Mic, Paperclip, Square, X } from 'lucide-react';
+import { ArrowRight, Mic, Paperclip, Square } from 'lucide-react';
 import type { ExtractedBooking, FlightLookupResult } from '../types';
 import {
   blobToBase64,
-  extractTripDetails,
-  lookupFlightArrival,
-  transcribeAudioRecording,
-} from '../lib/extract';
+  EMPTY_EXTRACTED_BOOKING,
+  parseInput,
+  parseTypedInputs,
+} from '../lib/parseInput';
+import { getCloudRetryMessage, subscribeCloudRetryMessage } from '../lib/lastAiCall';
+import { startVoiceCapture, type VoiceController } from '../lib/voice';
 
 export interface ExtractionDraft {
-  source: 'text' | 'voice';
+  draftId: string;
+  source: 'text' | 'upload' | 'voice';
   transcript: string | null;
+  rawTypedText?: string | null;
   extracted: ExtractedBooking;
   flightLookup: FlightLookupResult;
   flightLookupAttempted: boolean;
+  previewImageUrl?: string | null;
+  previewImageUrls?: string[];
+  attachmentName?: string | null;
+  noticeBanner?: string | null;
+  errorReason?: string | null;
+  isAppCheckError?: boolean;
 }
+
+const EMPTY_FLIGHT_LOOKUP: FlightLookupResult = {
+  found: false,
+  airportIata: null,
+  airportName: null,
+  airportCountry: null,
+  landingLocalISO: null,
+};
+
+function createDraftId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export type ExampleTripId = 'heathrow' | 'zurich' | 'london';
+
+const EXAMPLE_TRIPS: ReadonlyArray<{
+  id: ExampleTripId;
+  title: string;
+  subtitle: string;
+  hidden?: boolean;
+}> = [
+  {
+    id: 'heathrow',
+    title: 'London Heathrow (LHR) to Westminster',
+    subtitle: 'Existing example · GBP',
+    hidden: true,
+  },
+  {
+    id: 'zurich',
+    title: 'Zurich',
+    subtitle: 'Zurich Airport (ZRH) to Walhalla Hotel · CHF',
+  },
+  {
+    id: 'london',
+    title: 'London (from New York)',
+    subtitle: 'London Heathrow Terminal 5 (LHR) to British Museum · GBP',
+  },
+];
 
 interface SetupScreenProps {
   isOnline: boolean;
   autoStartVoice?: boolean;
+  hasSavedTrip?: boolean;
+  flightInputValue?: string;
+  onFlightInputChange?: (value: string) => void;
+  hotelInputValue?: string;
+  onHotelInputChange?: (value: string) => void;
+  spokenTranscriptValue?: string;
+  onSpokenTranscriptChange?: (value: string) => void;
   onAutoVoiceHandled?: () => void;
   onExtracted: (draft: ExtractionDraft) => void;
-  onLoadExample: () => void;
+  onLoadExample: (exampleId?: ExampleTripId) => void;
+  onCancelTrip?: () => void;
 }
 
 interface SpeechRecognitionAlternative {
@@ -39,6 +98,7 @@ interface SpeechRecognitionEventLike extends Event {
 
 interface SpeechRecognitionErrorEventLike extends Event {
   error?: string;
+  message?: string;
 }
 
 interface SpeechRecognitionInstance {
@@ -64,156 +124,177 @@ function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
   return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
 }
 
+function mapSpeechErrorReason(errorCode: string | undefined): string {
+  switch (errorCode) {
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return 'Microphone blocked. Allow microphone access or type your details below.';
+    case 'no-speech':
+      return 'No speech heard. Type or paste your details below.';
+    case 'audio-capture':
+      return 'No microphone found. Type or paste your details below.';
+    case 'network':
+      return 'Not connected. Speech recognition needs a connection, or type your details below.';
+    case 'language-not-supported':
+      return 'British English speech recognition is unavailable here. Type or paste your details below.';
+    case 'aborted':
+      return 'Voice input stopped. Edit or type your details below.';
+    default:
+      return errorCode
+        ? `Speech recognition failed (${errorCode}). Type or paste your details below.`
+        : 'Speech recognition failed. Type or paste your details below.';
+  }
+}
+
 export const SetupScreen: React.FC<SetupScreenProps> = ({
   isOnline,
   autoStartVoice,
+  hasSavedTrip = false,
+  flightInputValue,
+  onFlightInputChange,
+  hotelInputValue,
+  onHotelInputChange,
+  spokenTranscriptValue,
+  onSpokenTranscriptChange,
   onAutoVoiceHandled,
   onExtracted,
   onLoadExample,
+  onCancelTrip,
 }) => {
-  const [flightInput, setFlightInput] = useState('');
-  const [hotelInput, setHotelInput] = useState('');
-  const [attachment, setAttachment] = useState<{
-    name: string;
-    mimeType: string;
-    data: string;
-  } | null>(null);
+  const [localFlightInput, setLocalFlightInput] = useState('');
+  const [localHotelInput, setLocalHotelInput] = useState('');
+  const [localSpokenTranscript, setLocalSpokenTranscript] = useState('');
+
+  const flightInput = flightInputValue ?? localFlightInput;
+  const setFlightInput = (val: string) => {
+    setLocalFlightInput(val);
+    onFlightInputChange?.(val);
+  };
+
+  const hotelInput = hotelInputValue ?? localHotelInput;
+  const setHotelInput = (val: string) => {
+    setLocalHotelInput(val);
+    onHotelInputChange?.(val);
+  };
+
+  const spokenTranscript = spokenTranscriptValue ?? localSpokenTranscript;
+  const setSpokenTranscript = (val: string) => {
+    setLocalSpokenTranscript(val);
+    onSpokenTranscriptChange?.(val);
+  };
+
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [showExampleChooser, setShowExampleChooser] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const [recordingMode, setRecordingMode] = useState<'speech' | 'media' | null>(null);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [cloudRetryMessage, setCloudRetryMessage] = useState<string | null>(() =>
+    getCloudRetryMessage()
+  );
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const mediaChunksRef = useRef<Blob[]>([]);
+  const voiceRef = useRef<VoiceController | null>(null);
   const speechTranscriptRef = useRef<string>('');
-
-  const stopMediaStream = () => {
-    if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
-      mediaStreamRef.current = null;
-    }
-  };
+  const voiceHandledRef = useRef<boolean>(false);
 
   useEffect(() => {
+    const unsub = subscribeCloudRetryMessage((msg) => {
+      setCloudRetryMessage(msg);
+    });
     return () => {
+      unsub();
       try {
+        voiceRef.current?.stop();
         recognitionRef.current?.stop();
       } catch {
         // Ignore cleanup errors
       }
-      try {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-          mediaRecorderRef.current.stop();
-        }
-      } catch {
-        // Ignore cleanup errors
-      }
-      stopMediaStream();
     };
   }, []);
 
   useEffect(() => {
-    if (autoStartVoice && isOnline && !isRecording && !isLoading) {
+    if (autoStartVoice && !isRecording && !isLoading) {
       onAutoVoiceHandled?.();
-      void handleStartRecording();
+      handleStartRecording();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoStartVoice]);
 
   const handleAttachmentChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setError(null);
-    const selected = e.target.files?.[0];
-    if (!selected) return;
+    const selectedFiles = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (selectedFiles.length === 0) return;
 
-    const mimeType = selected.type || 'application/octet-stream';
-    if (!mimeType.startsWith('image/') && mimeType !== 'application/pdf') {
-      setError('Please choose a photo, screenshot, or PDF booking.');
-      e.target.value = '';
+    const { extractBookingUploadSafe, prepareUploadFiles } = await import('../lib/extract');
+    const prepared = await prepareUploadFiles(selectedFiles, { readBase64: isOnline });
+    if (prepared.error) {
+      setError(prepared.error);
       return;
     }
 
-    if (selected.size > 10 * 1024 * 1024) {
-      setError('That image or PDF is too large. Please choose one under 10 MB.');
-      e.target.value = '';
-      return;
-    }
+    const previewImageUrls = prepared.previewImageUrls;
+    const previewImageUrl = previewImageUrls[0] ?? null;
+    const attachmentName = prepared.attachmentNames.join(', ') || 'Booking confirmation';
 
-    try {
-      const base64 = await blobToBase64(selected);
-      setAttachment({
-        name: selected.name || 'Booking confirmation',
-        mimeType,
-        data: base64,
+    if (!isOnline) {
+      const offlineNotice = prepared.tooManyFilesNotice
+        ? `${prepared.tooManyFilesNotice} Reading photos needs a connection. Type the details instead.`
+        : 'Reading photos needs a connection. Type the details instead.';
+      onExtracted({
+        draftId: createDraftId(),
+        source: 'upload',
+        transcript: null,
+        extracted: { ...EMPTY_EXTRACTED_BOOKING },
+        flightLookup: { ...EMPTY_FLIGHT_LOOKUP },
+        flightLookupAttempted: false,
+        previewImageUrl,
+        previewImageUrls,
+        attachmentName,
+        noticeBanner: offlineNotice,
+        errorReason: 'Not connected',
+        isAppCheckError: false,
       });
-    } catch {
-      setError('Could not read that booking. Please try another image or PDF.');
-    } finally {
-      e.target.value = '';
+      return;
     }
-  };
 
-  const runExtractionAndLookup = async (
-    textPayload: string,
-    inlineData: { mimeType: string; data: string } | undefined,
-    source: 'text' | 'voice',
-    transcript: string | null
-  ) => {
     setIsLoading(true);
-    setError(null);
     try {
-      const extracted = await extractTripDetails({
-        text: textPayload || undefined,
-        inlineData,
+      const outcome = await extractBookingUploadSafe({
+        inlineDataList: prepared.inlineDataList,
       });
-
-      // Discard uploaded booking immediately from memory right after extraction
-      setAttachment(null);
-      if (uploadInputRef.current) {
-        uploadInputRef.current.value = '';
-      }
-
-      // If user typed a flight number directly and extraction missed it, keep literal fallback only if typed in flight box
-      if (!extracted.flightNumber && flightInput.trim() && source === 'text') {
-        extracted.flightNumber = flightInput.trim();
-      }
-      if (!extracted.hotelName && !extracted.hotelAddress && hotelInput.trim() && source === 'text') {
-        extracted.hotelName = hotelInput.trim();
-      }
-
-      let flightLookup: FlightLookupResult = {
-        found: false,
-        airportIata: null,
-        airportName: null,
-        airportCountry: null,
-        landingLocalISO: null,
-      };
-      let flightLookupAttempted = false;
-
-      if (extracted.flightNumber) {
-        flightLookupAttempted = true;
-        flightLookup = await lookupFlightArrival(extracted.flightNumber, extracted.flightDate);
-      }
 
       onExtracted({
-        source,
-        transcript,
-        extracted,
-        flightLookup,
-        flightLookupAttempted,
+        draftId: createDraftId(),
+        source: 'upload',
+        transcript: null,
+        extracted: outcome.extracted,
+        flightLookup: { ...EMPTY_FLIGHT_LOOKUP },
+        flightLookupAttempted: false,
+        previewImageUrl,
+        previewImageUrls,
+        attachmentName,
+        noticeBanner: prepared.tooManyFilesNotice,
+        errorReason: outcome.errorReason,
+        isAppCheckError: outcome.isAppCheckError,
       });
     } catch (err) {
-      setAttachment(null);
-      if (uploadInputRef.current) {
-        uploadInputRef.current.value = '';
-      }
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Could not read those details right now. Please try again.'
-      );
+      console.error('Upload handling error:', err);
+      onExtracted({
+        draftId: createDraftId(),
+        source: 'upload',
+        transcript: null,
+        extracted: { ...EMPTY_EXTRACTED_BOOKING },
+        flightLookup: { ...EMPTY_FLIGHT_LOOKUP },
+        flightLookupAttempted: false,
+        previewImageUrl,
+        previewImageUrls,
+        attachmentName,
+        noticeBanner: prepared.tooManyFilesNotice,
+        errorReason: err instanceof Error ? err.message : 'Unable to process the selected booking.',
+        isAppCheckError: false,
+      });
     } finally {
       setIsLoading(false);
     }
@@ -225,182 +306,159 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
 
     const hasFlight = flightInput.trim().length > 0;
     const hasHotel = hotelInput.trim().length > 0;
-    const hasAttachment = attachment !== null;
+    const hasSpoken = spokenTranscript.trim().length > 0;
 
-    if (!hasFlight && !hasHotel && !hasAttachment) {
-      setError('Enter a flight number, a hotel name or address, or upload a booking.');
+    if (!hasFlight && !hasHotel && !hasSpoken) {
+      setError("Enter a flight or booking number, where you're staying, plain text, or upload a booking.");
       return;
     }
 
-    if (!isOnline) {
-      setError('Connect once to set up your route. After that Porter works offline.');
-      return;
-    }
+    const rawTypedText =
+      [flightInput.trim(), hotelInput.trim()].filter(Boolean).join('\n') || null;
+    const source: ExtractionDraft['source'] = hasSpoken ? 'voice' : 'text';
+    const transcriptForDraft = hasSpoken ? spokenTranscript.trim() : null;
 
-    const parts: string[] = [];
-    if (hasFlight) parts.push(`Flight: ${flightInput.trim()}`);
-    if (hasHotel) parts.push(`Hotel: ${hotelInput.trim()}`);
+    if (isOnline) {
+      setIsLoading(true);
+      try {
+        const extractionPrompt = [
+          hasFlight
+            ? `Flight, booking number or arrival airport input: ${flightInput.trim()}`
+            : '',
+          hasHotel ? `Where are you staying input: ${hotelInput.trim()}` : '',
+          hasSpoken ? `Spoken input: ${spokenTranscript.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
 
-    await runExtractionAndLookup(
-      parts.join('\n'),
-      attachment ? { mimeType: attachment.mimeType, data: attachment.data } : undefined,
-      'text',
-      null
-    );
-  };
+        const { extractFrontPageDetails } = await import('../lib/extract');
+        const extractedFields = await extractFrontPageDetails(extractionPrompt);
 
-  const startMediaRecorderFallback = async () => {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
-      typeof MediaRecorder === 'undefined'
-    ) {
-      setError('Voice recording is not supported in this browser. Please type your details.');
-      return;
-    }
+        const airportName = extractedFields.arrivalAirport;
+        const iataMatch = airportName
+          ? airportName.match(/\(([A-Z]{3})\)/)?.[1] ??
+            airportName.match(/^([A-Z]{3})$/)?.[1] ??
+            null
+          : null;
+        const datePart =
+          extractedFields.flightDate ?? new Date().toISOString().slice(0, 10);
+        const landingLocalISO = extractedFields.landingTime
+          ? `${datePart}T${extractedFields.landingTime}`
+          : null;
+        const fallbackBookingRef =
+          !extractedFields.flightNumber && !airportName && hasFlight
+            ? parseTypedInputs(flightInput, hotelInput).bookingReference
+            : null;
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      mediaChunksRef.current = [];
-
-      const preferredMime = MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : MediaRecorder.isTypeSupported('audio/mp4')
-          ? 'audio/mp4'
-          : '';
-      const recorder = preferredMime
-        ? new MediaRecorder(stream, { mimeType: preferredMime })
-        : new MediaRecorder(stream);
-
-      mediaRecorderRef.current = recorder;
-      setRecordingMode('media');
-      setIsRecording(true);
-      setError(null);
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          mediaChunksRef.current.push(event.data);
-        }
-      };
-
-      recorder.onstop = async () => {
-        setIsRecording(false);
-        setRecordingMode(null);
-        stopMediaStream();
-
-        const blob = new Blob(mediaChunksRef.current, {
-          type: recorder.mimeType || 'audio/webm',
+        onExtracted({
+          draftId: createDraftId(),
+          source,
+          transcript: transcriptForDraft,
+          rawTypedText,
+          extracted: {
+            ...EMPTY_EXTRACTED_BOOKING,
+            flightNumber: extractedFields.flightNumber,
+            bookingReference: fallbackBookingRef,
+            flightDate: extractedFields.flightDate,
+            hotelName: extractedFields.stayingAt,
+            hotelPhone: null,
+          },
+          flightLookup: {
+            ...EMPTY_FLIGHT_LOOKUP,
+            found: Boolean(airportName || iataMatch || landingLocalISO),
+            airportIata: iataMatch,
+            airportName,
+            landingLocalISO,
+          },
+          flightLookupAttempted: false,
         });
-        mediaChunksRef.current = [];
-
-        if (blob.size < 100) {
-          setError('No voice audio was captured. Please try speaking again.');
-          return;
-        }
-
-        setIsLoading(true);
-        try {
-          const base64 = await blobToBase64(blob);
-          const transcript = await transcribeAudioRecording(
-            base64,
-            recorder.mimeType || 'audio/webm'
-          );
-          await runExtractionAndLookup(transcript, undefined, 'voice', transcript);
-        } catch (err) {
-          setIsLoading(false);
-          setError(
-            err instanceof Error
-              ? err.message
-              : 'Could not transcribe your voice recording.'
-          );
-        }
-      };
-
-      recorder.start();
-    } catch {
-      stopMediaStream();
-      setIsRecording(false);
-      setRecordingMode(null);
-      setError('Microphone access was blocked. Allow microphone access or type your details.');
+        return;
+      } catch (err) {
+        console.warn('Front-page Cloud extraction failed, falling back to parseTypedInputs:', err);
+      } finally {
+        setIsLoading(false);
+      }
     }
+
+    const fallbackFirstInput = [flightInput.trim(), spokenTranscript.trim()]
+      .filter(Boolean)
+      .join(' ');
+    const parsed = parseTypedInputs(fallbackFirstInput, hotelInput);
+    const landingLocalISO = parsed.arrivalTime
+      ? `${new Date().toISOString().slice(0, 10)}T${parsed.arrivalTime}`
+      : null;
+
+    onExtracted({
+      draftId: createDraftId(),
+      source,
+      transcript: transcriptForDraft,
+      rawTypedText,
+      extracted: {
+        ...EMPTY_EXTRACTED_BOOKING,
+        flightNumber: parsed.flightNumber,
+        bookingReference: parsed.bookingReference,
+        hotelName: parsed.hotelName,
+        hotelPhone: null,
+      },
+      flightLookup: {
+        ...EMPTY_FLIGHT_LOOKUP,
+        landingLocalISO,
+      },
+      flightLookupAttempted: false,
+    });
   };
 
-  const handleStartRecording = async () => {
-    if (!isOnline) {
-      setError('Needs a connection');
-      return;
-    }
+  const finishVoiceToConfirm = (transcript: string, errorReason: string | null) => {
+    const cleanTranscript = transcript.trim();
+    const parsed = parseInput(cleanTranscript);
+    const landingLocalISO = parsed.arrivalTime
+      ? `${new Date().toISOString().slice(0, 10)}T${parsed.arrivalTime}`
+      : null;
 
+    onExtracted({
+      draftId: createDraftId(),
+      source: 'voice',
+      transcript: cleanTranscript,
+      extracted: {
+        ...EMPTY_EXTRACTED_BOOKING,
+        flightNumber: parsed.flightNumber,
+        bookingReference: parsed.bookingReference,
+        hotelName: parsed.hotelName,
+        hotelPhone: null,
+      },
+      flightLookup: {
+        ...EMPTY_FLIGHT_LOOKUP,
+        landingLocalISO,
+      },
+      flightLookupAttempted: false,
+      errorReason,
+    });
+  };
+
+  const handleStartRecording = () => {
     if (isRecording) {
-      if (recordingMode === 'speech') {
-        recognitionRef.current?.stop();
-      } else if (recordingMode === 'media') {
-        mediaRecorderRef.current?.stop();
-      }
+      voiceRef.current?.stop();
+      setIsRecording(false);
       return;
     }
 
     setError(null);
-    const SpeechCtor = getSpeechRecognitionCtor();
-    if (SpeechCtor) {
-      try {
-        const recognition = new SpeechCtor();
-        recognition.lang = 'en-US';
-        recognition.interimResults = true;
-        recognition.maxAlternatives = 1;
-        recognition.continuous = false;
-        speechTranscriptRef.current = '';
-        recognitionRef.current = recognition;
-        setRecordingMode('speech');
-        setIsRecording(true);
-
-        let handledResult = false;
-
-        recognition.onresult = (event) => {
-          let combined = '';
-          for (let i = 0; i < event.results.length; i++) {
-            combined += event.results[i][0].transcript + ' ';
-          }
-          speechTranscriptRef.current = combined.trim();
-        };
-
-        recognition.onerror = (event) => {
-          setIsRecording(false);
-          setRecordingMode(null);
-          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-            setError('Microphone access was blocked. Allow microphone access or type your details.');
-          } else if (event.error === 'network') {
-            // Fall back to MediaRecorder + Gemini transcription when browser speech service fails
-            void startMediaRecorderFallback();
-          } else if (event.error !== 'aborted') {
-            setError('Could not hear you clearly. Please tap "Speak it" and try again.');
-          }
-          handledResult = true;
-        };
-
-        recognition.onend = () => {
-          setIsRecording(false);
-          setRecordingMode(null);
-          if (handledResult) return;
-          const transcript = speechTranscriptRef.current.trim();
-          if (!transcript) {
-            setError('No speech was heard. Tap "Speak it" and try again.');
-            return;
-          }
-          void runExtractionAndLookup(transcript, undefined, 'voice', transcript);
-        };
-
-        recognition.start();
-        return;
-      } catch {
+    speechTranscriptRef.current = '';
+    setLiveTranscript('');
+    setIsRecording(true);
+    voiceRef.current = startVoiceCapture({
+      onTranscript: (spokenText) => {
+        speechTranscriptRef.current = spokenText;
+        setLiveTranscript(spokenText);
+        setSpokenTranscript(spokenText);
+      },
+      onError: (msg) => {
+        setError(msg);
+      },
+      onStop: () => {
         setIsRecording(false);
-        setRecordingMode(null);
-      }
-    }
-
-    await startMediaRecorderFallback();
+      },
+    });
   };
 
   return (
@@ -420,7 +478,7 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
       >
         <div className="space-y-1.5">
           <label htmlFor="flight-input" className="block text-sm font-semibold text-slate-800">
-            Flight number
+            Flight, booking number or arrival airport
           </label>
           <input
             id="flight-input"
@@ -430,16 +488,17 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
               setFlightInput(e.target.value);
               if (error) setError(null);
             }}
-            placeholder="Flight number, for example BA 106"
+            placeholder="e.g. BA 106, booking ref, or Heathrow"
             autoComplete="off"
             disabled={isLoading}
             className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-base text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20 disabled:bg-slate-50"
           />
+          <p className="text-xs text-slate-500">Enter the airport where you will land.</p>
         </div>
 
         <div className="space-y-1.5">
           <label htmlFor="hotel-input" className="block text-sm font-semibold text-slate-800">
-            Hotel name or address
+            Where are you staying?
           </label>
           <input
             id="hotel-input"
@@ -449,7 +508,7 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
               setHotelInput(e.target.value);
               if (error) setError(null);
             }}
-            placeholder="Hotel name or street address"
+            placeholder="Hotel, Airbnb or full address"
             autoComplete="off"
             disabled={isLoading}
             className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-base text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20 disabled:bg-slate-50"
@@ -459,8 +518,9 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
         <input
           ref={uploadInputRef}
           type="file"
+          multiple
           accept="image/*,application/pdf"
-          onChange={handleAttachmentChange}
+          onChange={(e) => void handleAttachmentChange(e)}
           className="hidden"
           aria-label="Upload ticket or booking"
         />
@@ -478,15 +538,13 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
 
           <button
             type="button"
-            onClick={() => void handleStartRecording()}
-            disabled={!isOnline || isLoading}
-            aria-label={!isOnline ? 'Needs a connection' : isRecording ? 'Tap to stop recording' : 'Speak it'}
+            onClick={handleStartRecording}
+            disabled={isLoading}
+            aria-label={isRecording ? 'Tap to stop' : 'Speak it'}
             className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border px-3.5 py-2.5 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-[#0F766E] ${
-              !isOnline
-                ? 'cursor-not-allowed border-slate-200 bg-slate-100 text-slate-500'
-                : isRecording
-                  ? 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100'
-                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+              isRecording
+                ? 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100'
+                : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
             }`}
           >
             {isRecording ? (
@@ -494,11 +552,6 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
                 <span className="h-2.5 w-2.5 rounded-full bg-red-600 animate-pulse shrink-0" aria-hidden="true" />
                 <Square className="h-3.5 w-3.5 fill-current shrink-0" aria-hidden="true" />
                 <span>Tap to stop</span>
-              </>
-            ) : !isOnline ? (
-              <>
-                <Mic className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Needs a connection</span>
               </>
             ) : (
               <>
@@ -509,17 +562,48 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
           </button>
         </div>
 
-        {attachment && (
-          <div className="flex items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3 py-2 text-sm text-teal-950">
-            <span className="truncate font-medium">Booking attached: {attachment.name}</span>
-            <button
-              type="button"
-              onClick={() => setAttachment(null)}
-              aria-label="Remove attached booking"
-              className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-teal-800 hover:bg-teal-100"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
+        {(isRecording || spokenTranscript.trim().length > 0) && (
+          <div className="rounded-xl border border-teal-200 bg-teal-50/70 p-3 text-sm text-slate-800">
+            {isRecording ? (
+              <>
+                <p className="text-xs font-semibold text-[#0F766E]">Listening…</p>
+                <p className="mt-1 min-h-[1.25rem] text-slate-900">
+                  {liveTranscript || "Say your flight or booking number and where you're staying."}
+                </p>
+              </>
+            ) : (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="spoken-transcript-input"
+                    className="text-xs font-semibold text-[#0F766E]"
+                  >
+                    Spoken text (check before tapping Add Trip)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSpokenTranscript('');
+                      setLiveTranscript('');
+                    }}
+                    className="text-xs font-semibold text-slate-600 hover:text-slate-900"
+                  >
+                    Clear
+                  </button>
+                </div>
+                <textarea
+                  id="spoken-transcript-input"
+                  rows={2}
+                  value={spokenTranscript}
+                  onChange={(e) => {
+                    setSpokenTranscript(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  disabled={isLoading}
+                  className="w-full rounded-lg border border-teal-200 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -532,25 +616,57 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
           </div>
         )}
 
-        <button
-          type="submit"
-          disabled={isLoading || isRecording}
-          className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#0F766E] px-5 py-3 text-base font-semibold text-white transition-colors hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E]"
-        >
-          <span>{isLoading ? 'Reading your trip details…' : 'Get my route'}</span>
-          {!isLoading && <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />}
-        </button>
+        <div>
+          <button
+            type="submit"
+            disabled={isLoading || isRecording}
+            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#0F766E] px-5 py-3 text-base font-semibold text-white transition-colors hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E]"
+          >
+            <span>
+              {isLoading ? (cloudRetryMessage ?? 'Reading your booking…') : 'Add Trip'}
+            </span>
+            {!isLoading && <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />}
+          </button>
+        </div>
       </form>
 
       <div className="mt-4 text-center">
         <button
           type="button"
-          onClick={onLoadExample}
+          onClick={() => setShowExampleChooser((prev) => !prev)}
+          aria-expanded={showExampleChooser}
           disabled={isLoading || isRecording}
           className="inline-flex min-h-[44px] items-center justify-center rounded-xl px-4 py-2 text-sm font-semibold text-[#0F766E] transition-colors hover:bg-teal-50 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[#0F766E]"
         >
           Show me an example
         </button>
+
+        {showExampleChooser && (
+          <div
+            role="region"
+            aria-label="Choose an example trip"
+            className="mt-2.5 space-y-2 rounded-2xl border border-slate-200 bg-white p-3 text-left shadow-xs"
+          >
+            <p className="px-1 text-xs font-semibold text-slate-600">
+              Choose an example trip
+            </p>
+            {EXAMPLE_TRIPS.filter((ex) => !ex.hidden).map((ex) => (
+              <button
+                key={ex.id}
+                type="button"
+                disabled={isLoading || isRecording}
+                onClick={() => {
+                  setShowExampleChooser(false);
+                  onLoadExample(ex.id);
+                }}
+                className="flex min-h-[44px] w-full flex-col justify-center rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-left transition-colors hover:border-[#0F766E] hover:bg-teal-50/50 focus-visible:outline-2 focus-visible:outline-[#0F766E]"
+              >
+                <span className="text-sm font-semibold text-slate-900">{ex.title}</span>
+                <span className="text-xs text-slate-600">{ex.subtitle}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </section>
   );
