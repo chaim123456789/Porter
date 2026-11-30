@@ -1,54 +1,38 @@
 # Porter
 
-> Your airport porter, in your pocket.
+> Porter in your pocket: your full arrival plan, online or offline.
 
-Porter is an offline-capable airport-to-hotel Progressive Web App built for travelers.
+Porter prepares a traveller's arrival before they fly and keeps working with no signal. It compares taxis, public transport and car rental for an airport and address, answers questions with hybrid AI, and shows a driver card in the driver's language.
 
-## Firebase AI Logic
+## Features
+- Upload a booking (up to 2 files), speak it or type it; Porter flags missing details and saves a trip bundle on the device
+- Three boxes (taxis, public transport, rental) with filters, "Official" or "Estimated" labels, tips, sources and Call or Website buttons
+- Chat and per-option questions, by typing or voice
+- Instant answers for common worries (2am safety, fake taxi check, phone dies)
+- Driver card in English, German, French, Italian or Spanish (works offline)
 
-Porter uses **Firebase AI Logic** hybrid inference so route reasoning works on-device first on supported desktop Chrome and seamlessly hands off to cloud or deterministic plans when needed:
+## Firebase AI Logic (hybrid inference)
+Porter uses the Firebase AI Logic web SDK (`getAI` with the Gemini Developer API backend). All inference is in `src/engine/firebaseEngine.ts`.
+1. **Online:** Cloud Gemini (gemini-3.5-flash-lite, with gemini-3.6-flash as a fallback) answers typed and spoken questions and reads uploaded bookings.
+2. **Offline, on desktop Chrome:** on-device Gemini Nano (after a one-time model download) answers.
+3. **Saved plan:** if neither is available, Porter shows the saved trip text. Suggestion chips always use fixed saved answers, so prices and times are exact.
 
-1. **On-device Gemini Nano (`ONLY_ON_DEVICE` / `PREFER_ON_DEVICE`)**: Used first on supported desktop Chrome and works offline with zero network calls.
-   - Badge: `Gemini Nano · Firebase AI Logic · on device`
-2. **Cloud Gemini Flash (`ONLY_IN_CLOUD` / hybrid handoff)**: Used when on-device inference is unavailable and the device is online, plus initial setup extraction, grounded official-fare checks, and translation.
-   - Badge: `Gemini Cloud · Firebase AI Logic · online`
-   - Fallback notice when Nano was unavailable: `Nano wasn't available, so this answer used the cloud.`
-3. **Deterministic Template Engine (`TemplateEngine`)**: Guaranteed offline fallback with zero AI when neither on-device nor cloud inference is available (including offline phones).
-   - Badge: `Saved plan · no AI`
+Answers must come from the saved trip, and amounts must appear in the saved data. A badge under each answer names the engine that produced it. Firebase App Check protects the AI calls. Phones have no Nano in the browser, so phones use Cloud plus the saved trip.
 
-```text
-Question / Disruption Event
-   │
-   ├─ Offline? ──► Firebase AI Logic (ONLY_ON_DEVICE)
-   │                   ├─ Success ──► Validate numbers ─► Badge: "Gemini Nano · Firebase AI Logic · on device"
-   │                   └─ Failure ──► TemplateEngine    ─► Badge: "Saved plan · no AI"
-   │
-   └─ Online?  ──► Firebase AI Logic (PREFER_ON_DEVICE)
-                       ├─ ON_DEVICE ──► Validate numbers ─► Badge: "Gemini Nano · Firebase AI Logic · on device"
-                       ├─ IN_CLOUD  ──► Validate numbers ─► Badge: "Gemini Cloud · Firebase AI Logic · online"
-                       └─ Failure   ──► TemplateEngine    ─► Badge: "Saved plan · no AI"
-```
+## Honest limits
+- Live Google Search research is built in but switched off in this demo (it needs a paid Google tier).
+- The two example trips (Zurich, London) were researched in advance from official sources; estimates are labelled.
+- New typed or uploaded trips show estimates. Taxi licensing is not verified.
+- The cloud model is Google Gemini. The demo video mentions "Claude" by mistake; Porter does not use Claude.
 
-### Setup
+## Run it
+1. Enable Firebase AI Logic (Gemini Developer API) in the Firebase console and create a web app.
+2. Copy `.env.example` to `.env` and fill in the Firebase values. Never commit `.env`.
+3. Create an App Check reCAPTCHA Enterprise key and set `VITE_APPCHECK_SITE_KEY`. For local testing set `VITE_APPCHECK_DEBUG=true` and register the debug token printed in the browser console.
+4. `npm install`, then `npm run dev`.
 
-1. In the Firebase console, enable **Firebase AI Logic** with the **Gemini Developer API** backend.
-2. Create a Firebase Web App and copy its config values into `.env` (starting from `.env.example` — never commit `.env`).
-3. Create an App Check **reCAPTCHA Enterprise** key and set `VITE_APPCHECK_SITE_KEY` in `.env`.
-4. To test locally with App Check debug mode, set `VITE_APPCHECK_DEBUG=true` in `.env`, run `npm run dev`, copy the debug token printed in the browser console, and register it in Firebase Console under **App Check > Apps > Manage debug tokens**.
-5. Select your Firebase project and deploy Hosting:
-   ```bash
-   firebase use --add
-   npm run deploy
-   ```
+## Repo rules
+`firebase/ai` and `getAI` are used in `src/firebase.ts` and `src/engine/firebaseEngine.ts`. `.env.example` has variable names only.
 
-### Desktop Chrome vs. Phones
-
-- **Desktop Chrome**: On-device Gemini Nano requires supported hardware and sufficient free storage (inspect status at `chrome://on-device-internals`). Tap **Get Nano for offline** in the header when available.
-- **Phones**: Phones do not run on-device Nano; Porter uses `Gemini Cloud · Firebase AI Logic · online` when connected and `Saved plan · no AI` (`TemplateEngine`) when offline.
-
-### Repo rules
-
-No direct model API calls; all inference lives in `src/engine/firebaseEngine.ts`. Reviewers can verify compliance by checking that:
-- `firebase/ai` and `getAI` are imported and used in `src/firebase.ts` and `src/engine/firebaseEngine.ts`.
-- Searching the repo returns zero direct model REST endpoints, zero legacy browser AI globals, zero legacy model SDK packages, and zero server-side model API key variables.
-- `.env.example` contains variable names only, and `.env` is ignored by git.
+## Licence
+Apache-2.0
