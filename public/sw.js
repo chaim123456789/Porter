@@ -1,4 +1,4 @@
-const SHELL_VERSION = 'porter-shell-v1';
+const SHELL_VERSION = 'porter-shell-v4';
 
 const CORE_SHELL_ASSETS = [
   '/',
@@ -16,11 +16,12 @@ const BUILT_SHELL_ASSETS = /*__BUILT_SHELL_ASSETS__*/[];
 const SHELL_ASSETS = Array.from(new Set([...CORE_SHELL_ASSETS, ...BUILT_SHELL_ASSETS]));
 
 self.addEventListener('install', (event) => {
+  self.skipWaiting();
   event.waitUntil(
     caches
       .open(SHELL_VERSION)
       .then((store) => store.addAll(SHELL_ASSETS))
-      .then(() => self.skipWaiting())
+      .catch(() => undefined)
   );
 });
 
@@ -31,7 +32,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key.startsWith('porter-shell-') && key !== SHELL_VERSION)
+            .filter((key) => key !== SHELL_VERSION)
             .map((key) => caches.delete(key))
         )
       )
@@ -66,8 +67,12 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Navigations: network-first, falling back to stored app shell offline.
-  if (request.mode === 'navigate') {
+  // Navigations and index.html: always network-first, falling back to stored app shell offline.
+  if (
+    request.mode === 'navigate' ||
+    (url.origin === self.location.origin &&
+      (url.pathname === '/' || url.pathname === '/index.html'))
+  ) {
     event.respondWith(
       fetch(request)
         .then((response) => {
