@@ -3,11 +3,12 @@ import { matchVerifiedRoute, VERIFIED_ROUTES } from '../data/verifiedRoutes';
 
 export function formatPrice(price: Price): string {
   if (!price) {
-    return 'Unknown — check price at counter';
+    return 'Check price at counter';
   }
-  const same = price.min === price.max;
+  if (price.min === 0 && price.max === 0) {
+    return 'Free';
+  }
   const formatNum = (n: number) => (Number.isInteger(n) ? `${n}` : n.toFixed(2));
-  const range = same ? formatNum(price.min) : `${formatNum(price.min)}–${formatNum(price.max)}`;
   const symbolMap: Record<string, string> = {
     GBP: '£',
     USD: '$',
@@ -16,11 +17,15 @@ export function formatPrice(price: Price): string {
     THB: '฿',
   };
   const sym = symbolMap[price.currency.toUpperCase()];
-  const formatted = sym ? `${sym}${range}` : `${price.currency} ${range}`;
-  if (price.status === 'unverified') {
-    return `${formatted} (unverified — check price at counter)`;
+  if (price.max === null || price.max === undefined) {
+    const minStr = sym
+      ? `${sym}${formatNum(price.min)}`
+      : `${price.currency} ${formatNum(price.min)}`;
+    return `from ${minStr}`;
   }
-  return formatted;
+  const same = price.min === price.max;
+  const range = same ? formatNum(price.min) : `${formatNum(price.min)}–${formatNum(price.max)}`;
+  return sym ? `${sym}${range}` : `${price.currency} ${range}`;
 }
 
 export function formatDuration(durationMin: RouteOption['durationMin']): string {
@@ -68,9 +73,9 @@ export function validateModelAnswer(
   let strippedCount = 0;
   let text = rawAnswer.trim();
 
-  // 1. Check currency amounts (e.g., £25, $30, €15, ¥2000, ฿500, 25 GBP)
+  // 1. Check currency amounts (e.g., £25, $30, €15, ¥2000, ฿500, CHF 7.20, 25 GBP)
   text = text.replace(
-    /(?:[£$€¥฿]\s?\d+(?:[.,]\d+)?(?:\s?[–-]\s?[£$€¥฿]?\d+(?:[.,]\d+)?)?|\b\d+(?:[.,]\d+)?(?:\s?[–-]\s?\d+(?:[.,]\d+)?)?\s?(?:GBP|USD|EUR|JPY|THB|baht|yen|pounds|dollars|euros)\b)/gi,
+    /(?:(?:[£$€¥฿]|CHF)\s?\d+(?:[.,]\d+)?(?:\s?[–-]\s?(?:[£$€¥฿]|CHF)?\d+(?:[.,]\d+)?)?|\b\d+(?:[.,]\d+)?(?:\s?[–-]\s?\d+(?:[.,]\d+)?)?\s?(?:GBP|USD|EUR|JPY|THB|CHF|baht|yen|pounds|dollars|euros)\b)/gi,
     (match) => {
       const nums = match.match(/\d+(?:[.,]\d+)?/g) ?? [];
       if (nums.length > 0 && nums.every((n) => isTokenAllowed(n, allowed))) {
@@ -130,6 +135,61 @@ export function validateModelAnswer(
   });
 
   return { text, strippedCount };
+}
+
+function extractPoundAmountsInPence(text: string): number[] {
+  const values: number[] = [];
+  const matches =
+    text.match(
+      /£\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:[–-]|to)\s*£?\s*\d+(?:,\d{3})*(?:\.\d+)?)?/gi
+    ) ?? [];
+  for (const m of matches) {
+    const nums = m.match(/\d+(?:,\d{3})*(?:\.\d+)?/g) ?? [];
+    for (const numStr of nums) {
+      const parsed = Number.parseFloat(numStr.replace(/,/g, ''));
+      if (Number.isFinite(parsed)) {
+        values.push(Math.round(parsed * 100));
+      }
+    }
+  }
+  return values;
+}
+
+/**
+ * Verifies every £ amount in a free-text chat answer either appears in the
+ * provided Trip Bundle context / user question, or equals the difference of
+ * two £ amounts present in the context / user question.
+ */
+export function validateChatPoundAmounts(
+  rawAnswer: string,
+  contextText: string,
+  userQuestion: string
+): { valid: boolean; allowedDiffTokens: string[] } {
+  const answerPence = extractPoundAmountsInPence(rawAnswer);
+  if (answerPence.length === 0) {
+    return { valid: true, allowedDiffTokens: [] };
+  }
+
+  const basePence = extractPoundAmountsInPence(`${contextText} ${userQuestion}`);
+  const allowedPence = new Set<number>(basePence);
+  const diffTokens = new Set<string>();
+
+  for (let i = 0; i < basePence.length; i += 1) {
+    for (let j = i + 1; j < basePence.length; j += 1) {
+      const diff = Math.abs(basePence[i] - basePence[j]);
+      allowedPence.add(diff);
+      const formatted = diff % 100 === 0 ? `${diff / 100}` : (diff / 100).toFixed(2);
+      diffTokens.add(`£${formatted}`);
+    }
+  }
+
+  for (const val of answerPence) {
+    if (!allowedPence.has(val)) {
+      return { valid: false, allowedDiffTokens: [] };
+    }
+  }
+
+  return { valid: true, allowedDiffTokens: [...diffTokens] };
 }
 
 export interface PlanValidationResult {
@@ -212,27 +272,35 @@ export function validateTripPlan(plan: TripPlan): PlanValidationResult {
     }
 
     if (opt.price !== null) {
-      const { min, max, currency, source, verifiedOn, status } = opt.price;
+      const { min, max, currency, source, verifiedOn, status, basis } = opt.price;
+      const isFreeWalk = Boolean(opt.isWalking || opt.transitSubmode === 'walking') && min === 0 && max === 0;
       if (
-        typeof min !== 'number' ||
-        typeof max !== 'number' ||
-        !Number.isFinite(min) ||
-        !Number.isFinite(max) ||
-        min <= 0 ||
-        min > max
+        !isFreeWalk &&
+        (typeof min !== 'number' ||
+          !Number.isFinite(min) ||
+          min <= 0 ||
+          (max !== null &&
+            (typeof max !== 'number' || !Number.isFinite(max) || min > max)))
       ) {
         return { valid: false, reason: `Route "${opt.title}" has an invalid price range.` };
       }
       if (typeof currency !== 'string' || currency.trim().length < 3) {
         return { valid: false, reason: `Route "${opt.title}" is missing a valid currency.` };
       }
-      if (typeof source !== 'string' || !/^https?:\/\//i.test(source.trim())) {
-        return { valid: false, reason: `Route "${opt.title}" price is missing a source URL.` };
+      const requiresVerifiedSource =
+        status === 'verified' && basis === 'grounded' && Boolean(source);
+      if (requiresVerifiedSource && source && !/^https?:\/\//i.test(source.trim())) {
+        return { valid: false, reason: `Route "${opt.title}" price source must be an http(s) URL.` };
       }
-      if (typeof verifiedOn !== 'string' || !verifiedOn.trim()) {
-        return { valid: false, reason: `Route "${opt.title}" price is missing a verification date.` };
+      if (verifiedOn !== undefined && typeof verifiedOn !== 'string') {
+        return { valid: false, reason: `Route "${opt.title}" price has invalid date.` };
       }
-      if (status === 'verified' && allowedDomains && !urlMatchesAnyDomain(source.trim(), allowedDomains)) {
+      if (
+        requiresVerifiedSource &&
+        source &&
+        allowedDomains &&
+        !urlMatchesAnyDomain(source.trim(), allowedDomains)
+      ) {
         return {
           valid: false,
           reason: `Route "${opt.title}" price source is not an official operator domain.`,

@@ -1,4 +1,5 @@
-import type { ReplanOutput, RouteOption, TripPlan } from '../types';
+import { GENERAL_LONDON_GUIDE } from '../data/verifiedRoutes';
+import type { ReplanOutput, RouteOption, TripBundle, TripPlan } from '../types';
 import { formatDuration, formatPrice } from './validate';
 
 export interface TemplateResult {
@@ -112,14 +113,24 @@ function buildRouteReply(option: RouteOption, reason: string, plan: TripPlan): T
   };
 }
 
+function formatEstPrice(option: RouteOption): string {
+  const formatted = formatPrice(option.price);
+  if (formatted === 'Free' || formatted === 'Check price at counter') return formatted;
+  return `Estimated ${formatted}`;
+}
+
 export function runTemplate(
   question: string,
   plan: TripPlan,
   pickedRouteId?: string | null,
-  trainCancelled?: boolean
+  trainCancelled?: boolean,
+  bundle?: TripBundle | null
 ): TemplateResult {
   const q = question.toLowerCase();
-  const rawOptions = plan.options ?? [];
+  const rawOptions =
+    bundle && Array.isArray(bundle.options) && bundle.options.length > 0
+      ? bundle.options
+      : plan.options ?? [];
   const options = trainCancelled
     ? rawOptions.filter((o) => o.mode !== 'public')
     : rawOptions;
@@ -130,7 +141,7 @@ export function runTemplate(
   const airport = getAirportLabel(plan);
   const hotelPhoneText = plan.hotel.phone
     ? `Call your hotel at ${plan.hotel.phone}`
-    : 'Your hotel phone number is unknown in the saved plan — check your booking confirmation';
+    : 'Check your hotel phone number in your booking details';
 
   // 0a. Cancelled train re-plan scenario
   if (trainCancelled && (q.includes('cancelled') || q.includes('canceled') || q.includes('re-plan') || q.includes('replan'))) {
@@ -156,14 +167,14 @@ export function runTemplate(
     const publicOpt = options.find((o) => o.mode === 'public');
     const stopsHint =
       publicOpt && publicOpt.stops.length > 0
-        ? `along your saved route (${publicOpt.stops.join(' → ')})`
+        ? `along ${publicOpt.title} (${publicOpt.stops.join(' → ')})`
         : 'along your current line';
     const taxiOpt = options.find((o) => o.mode === 'taxi');
     const taxiFallback = taxiOpt
-      ? `take an official ${taxiOpt.title} from outside the station (${formatPrice(taxiOpt.price)})`
-      : `use an official licensed taxi outside the station or ${hotelPhoneText.toLowerCase()}`;
+      ? `take ${taxiOpt.title} (${formatEstPrice(taxiOpt)}) from outside the station`
+      : `use a licensed taxi rank outside the station or ${hotelPhoneText.toLowerCase()}`;
     return {
-      answer: `Get off at the very next staffed station stop ${stopsHint} (specific stop names and platforms are not listed in your plan — check the train display or ask staff). Why: stepping off at a staffed station keeps you safe indoors where you can cross to the opposite direction and ride back toward ${hotel}. Fallback: if return service has stopped, ${taxiFallback}.`,
+      answer: `For ${hotel}: ${GENERAL_LONDON_GUIDE.missedStop} (${stopsHint}). Fallback: if trains have stopped, ${taxiFallback}.`,
       routeId: publicOpt?.id ?? null,
     };
   }
@@ -171,18 +182,139 @@ export function runTemplate(
   // 0c. Disruption: "It's 2am, what's safe?"
   if (/\b(2am|2 am|two am|what's safe|whats safe)\b/.test(q)) {
     const safeOpt = pickSafestNightOption(options);
+    const areaNote = bundle?.nightSafetyNote ? ` ${bundle.nightSafetyNote}` : '';
+    const busOpt = options.find((o) => o.transitSubmode === 'bus');
     const realAction = plan.hotel.phone
-      ? `call ${hotel} at ${plan.hotel.phone} to confirm late check-in, or speak with the staffed ${airport} information desk before stepping outside.`
-      : `go to the staffed ${airport} information desk to confirm the official taxi rank location (hotel phone is unknown in your saved plan).`;
+      ? `call ${hotel} at ${plan.hotel.phone} to confirm late check-in.`
+      : busOpt
+        ? `or take ${busOpt.title} (${formatEstPrice(busOpt)}, ${formatDuration(busOpt.durationMin)}).`
+        : `speak with the staffed ${airport} information desk before stepping outside.`;
     if (safeOpt) {
       return {
-        answer: `At 2am, take ${safeOpt.title} (${formatPrice(safeOpt.price)}, ${formatDuration(safeOpt.durationMin)}). Why: ${safeOpt.scamWarning ? safeOpt.scamWarning + ' ' : ''}it is the safest late-night option to ${hotel} with minimal waiting or street walking. Fallback: ${realAction}`,
+        answer: `At 2am to ${hotel}, take ${safeOpt.title} (${formatEstPrice(safeOpt)}, ${formatDuration(safeOpt.durationMin)}).${areaNote} ${GENERAL_LONDON_GUIDE.fakeTaxi} Fallback: ${realAction}`,
         routeId: safeOpt.id,
       };
     }
     return {
-      answer: `At 2am, use the official airport taxi rank outside ${airport} Arrivals or an official airport night bus to ${hotel}. Why: signed official ranks avoid terminal touts and isolated late-night walks (Unknown — check price at counter). Fallback: ${realAction}`,
+      answer: `At 2am, use the signed official taxi rank outside ${airport} Arrivals or the night bus to ${hotel}. ${GENERAL_LONDON_GUIDE.nightBuses} Fallback: ${realAction}`,
       routeId: null,
+    };
+  }
+
+  // 0c-2a. Compare Cabs vs Rental (Time + Money breakdown) from THIS Bundle
+  if (
+    /\b(cab|cabs|taxi)\b/.test(q) &&
+    /\b(rental|rentals|car hire|rent a car)\b/.test(q)
+  ) {
+    const fastestCab =
+      options.filter((o) => o.mode === 'taxi').sort((a, b) => (a.durationMin?.min ?? 999) - (b.durationMin?.min ?? 999))[0] ?? null;
+    const cheapestCab =
+      options.filter((o) => o.mode === 'taxi').sort((a, b) => (a.price?.min ?? 9999) - (b.price?.min ?? 9999))[0] ?? null;
+    const cheapestRental =
+      options.filter((o) => o.mode === 'rental').sort((a, b) => (a.price?.min ?? 9999) - (b.price?.min ?? 9999))[0] ?? null;
+    const inclusiveRental =
+      options.find((o) => o.mode === 'rental' && o.insuranceIncluded) ?? cheapestRental;
+
+    const parts: string[] = [`Time + Money breakdown for ${airport} to ${hotel}:`];
+    if (fastestCab) {
+      parts.push(
+        `Mini Cabs / Cabs (${cheapestCab && cheapestCab.id !== fastestCab.id ? `${cheapestCab.title} or ` : ''}${fastestCab.title}): ${formatDuration(fastestCab.durationMin)} · ${formatEstPrice(fastestCab)} door-to-door with no parking or deposit.`
+      );
+    }
+    if (inclusiveRental) {
+      const feeNote =
+        inclusiveRental.hiddenFees && inclusiveRental.hiddenFees.length > 0
+          ? `plus ${inclusiveRental.hiddenFees[0]}`
+          : 'no hidden counter fees';
+      parts.push(
+        `Rental (${inclusiveRental.title}): ${formatDuration(inclusiveRental.durationMin)} · ${formatEstPrice(inclusiveRental)} (${feeNote}; includes shuttle transfer and hotel parking check).`
+      );
+    }
+    return {
+      answer: parts.join(' '),
+      routeId: fastestCab?.id ?? inclusiveRental?.id ?? null,
+    };
+  }
+
+  // 0c-2b. Compare Cabs vs Public Transport (Time + Money breakdown) from THIS Bundle
+  if (
+    (/\b(taxi|cab|cabs|black cab)\b/.test(q) && /\b(uber|bolt|minicab|public|transport|train|tube|bus)\b/.test(q)) ||
+    /\b(black cab vs|uber vs|bolt vs|minicab vs)\b/.test(q)
+  ) {
+    const publicRec = options.find((o) => o.mode === 'public' && o.recommended) ?? options.find((o) => o.mode === 'public');
+    const cheapestPublic =
+      options.filter((o) => o.mode === 'public').sort((a, b) => (a.price?.min ?? 9999) - (b.price?.min ?? 9999))[0] ?? publicRec;
+    const blackCab = options.find((o) => o.mode === 'taxi' && o.transitSubmode === 'black_cab') ?? options.find((o) => o.mode === 'taxi');
+    const appCab = options.find((o) => o.mode === 'taxi' && (o.transitSubmode === 'uber' || o.transitSubmode === 'bolt'));
+    const minicab = options.find((o) => o.mode === 'taxi' && o.transitSubmode === 'minicab');
+    const parts: string[] = [`Time + Money breakdown for ${airport} to ${hotel}:`];
+    if (publicRec) {
+      parts.push(
+        `Public Transport (${publicRec.title}): ${formatDuration(publicRec.durationMin)} · ${formatEstPrice(publicRec)}${
+          cheapestPublic && cheapestPublic.id !== publicRec.id
+            ? ` (cheapest: ${cheapestPublic.title} at ${formatEstPrice(cheapestPublic)}, ${formatDuration(cheapestPublic.durationMin)})`
+            : ''
+        }.`
+      );
+    }
+    if (blackCab) {
+      parts.push(`Cabs — ${blackCab.title}: ${formatDuration(blackCab.durationMin)} · ${formatEstPrice(blackCab)}.`);
+    }
+    if (appCab) {
+      parts.push(`${appCab.title}: ${formatDuration(appCab.durationMin)} · ${formatEstPrice(appCab)}.`);
+    }
+    if (minicab) {
+      parts.push(`${minicab.title}: ${formatDuration(minicab.durationMin)} · ${formatEstPrice(minicab)}.`);
+    }
+    parts.push(
+      q.includes('black cab') || q.includes('bolt') || q.includes('minicab')
+        ? GENERAL_LONDON_GUIDE.blackCabVsUberVsBoltVsMinicab
+        : GENERAL_LONDON_GUIDE.taxiVsUberVsPublic
+    );
+    return {
+      answer: parts.join(' '),
+      routeId: publicRec?.id ?? blackCab?.id ?? null,
+    };
+  }
+
+  // 0c-3. Static General London knowledge (fake taxi, hotel changed, delayed flight, phone dies, oyster/contactless, night bus)
+  if (/\b(fake taxi|tout|touts|unlicensed|scam driver|approached)\b/.test(q)) {
+    return {
+      answer: `For ${airport} to ${hotel}: ${GENERAL_LONDON_GUIDE.fakeTaxi}`,
+      routeId: options.find((o) => o.mode === 'taxi')?.id ?? null,
+    };
+  }
+  if (/\b(hotel changed|changed hotel|new hotel|wrong hotel)\b/.test(q)) {
+    return {
+      answer: `Updated destination (${hotel}): ${GENERAL_LONDON_GUIDE.hotelChanged} Use "Edit trip" at the top whenever you are online to save updated local routes once.`,
+      routeId: options[0]?.id ?? null,
+    };
+  }
+  if (/\b(flight delayed|delayed|missed connection|late flight)\b/.test(q)) {
+    const checkIn = bundle?.checkInNote ? ` Check-in note: ${bundle.checkInNote}` : '';
+    return {
+      answer: `${GENERAL_LONDON_GUIDE.flightDelayed}${checkIn} ${hotelPhoneText} if you will arrive past midnight.`,
+      routeId: null,
+    };
+  }
+  if (/\b(phone dies|dead phone|no battery|no signal|no sim|no data)\b/.test(q)) {
+    return {
+      answer: `${GENERAL_LONDON_GUIDE.phoneDies} Your hotel: ${hotel}${plan.hotel.address ? ` (${plan.hotel.address})` : ''}.`,
+      routeId: null,
+    };
+  }
+  if (/\b(oyster|contactless|tap|ticket|card|kids free|under 11)\b/.test(q)) {
+    return {
+      answer: `${GENERAL_LONDON_GUIDE.oysterContactless}`,
+      routeId: options.find((o) => o.mode === 'public')?.id ?? null,
+    };
+  }
+  if (/\b(night bus|n9|overnight bus|buses at night)\b/.test(q)) {
+    const busOpt = options.find((o) => o.transitSubmode === 'bus');
+    const busStats = busOpt ? ` (${busOpt.title}: ${formatEstPrice(busOpt)}, ${formatDuration(busOpt.durationMin)})` : '';
+    return {
+      answer: `${GENERAL_LONDON_GUIDE.nightBuses}${busStats} To ${hotel}.`,
+      routeId: busOpt?.id ?? null,
     };
   }
 
